@@ -1,0 +1,131 @@
+name: SBI DevSecOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  secret-scan:
+    name: 1. Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast-and-iac:
+    name: 2. Semgrep SAST & Trivy IaC Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep SAST (OWASP + JS)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep \
+            semgrep scan \
+            --config p/owasp-top-ten \
+            --config p/javascript \
+            --severity ERROR \
+            --error \
+            /src/backend /src/frontend
+
+      - name: Install Trivy CLI
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          trivy --version
+
+      - name: Run Trivy Config Scan (Terraform, K8s & Dockerfiles)
+        run: |
+          trivy config \
+            --skip-dirs .terraform \
+            --ignorefile terraform/.trivyignore \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            terraform/ k8s/ backend/ frontend/
+
+  build-scan-push:
+    name: 3. Build, Scan & Push to ECR
+    needs: [secret-scan, sast-and-iac]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      ecr_registry: ${{ steps.meta.outputs.ecr_registry }}
+      img_tag: ${{ steps.meta.outputs.img_tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set Immutable Image Tag
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          IMG_TAG="v-${{ github.run_number }}-${SHORT_SHA}"
+          echo "ecr_registry=${{ steps.login-ecr.outputs.registry }}" >> "$GITHUB_OUTPUT"
+          echo "img_tag=${IMG_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Trivy CLI
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Build, Trivy Image Scan & Push (Backend + Frontend)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMG_TAG: ${{ steps.meta.outputs.img_tag }}
+        run: |
+          docker build -t "${ECR_REGISTRY}/sbi-backend:${IMG_TAG}" ./backend
+          docker build -t "${ECR_REGISTRY}/sbi-frontend:${IMG_TAG}" ./frontend
+
+          trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${ECR_REGISTRY}/sbi-backend:${IMG_TAG}"
+          trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${ECR_REGISTRY}/sbi-frontend:${IMG_TAG}"
+
+          docker push "${ECR_REGISTRY}/sbi-backend:${IMG_TAG}"
+          docker push "${ECR_REGISTRY}/sbi-frontend:${IMG_TAG}"
+
+  deploy-prod:
+    name: 4. Deploy to Production EKS
+    needs: [build-scan-push]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: self-hosted
+
+    steps:
+      - name: Verify Cluster Access & Roll Out New Images
+        env:
+          ECR_REGISTRY: ${{ needs.build-scan-push.outputs.ecr_registry }}
+          IMG_TAG: ${{ needs.build-scan-push.outputs.img_tag }}
+        run: |
+          kubectl set image deployment/sbi-backend backend="${ECR_REGISTRY}/sbi-backend:${IMG_TAG}" -n sbi-bank
+          kubectl set image deployment/sbi-frontend frontend="${ECR_REGISTRY}/sbi-frontend:${IMG_TAG}" -n sbi-bank
+          kubectl rollout status deployment/sbi-backend -n sbi-bank --timeout=180s
+          kubectl rollout status deployment/sbi-frontend -n sbi-bank --timeout=180s
+          kubectl get pods -n sbi-bank -o wide
