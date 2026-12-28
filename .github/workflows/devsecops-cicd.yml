@@ -52,12 +52,25 @@ jobs:
 
       - name: Run Trivy Config Scan (Terraform, K8s & Dockerfiles)
         run: |
+          FAILED=0
+
+          echo "=== Scanning terraform/ (with scoped .trivyignore) ==="
           trivy config \
             --skip-dirs .terraform \
             --ignorefile terraform/.trivyignore \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
-            terraform/ k8s/ backend/ frontend/
+            terraform/ || FAILED=1
+
+          for dir in k8s backend frontend; do
+            echo "=== Scanning ${dir}/ ==="
+            trivy config \
+              --severity HIGH,CRITICAL \
+              --exit-code 1 \
+              "${dir}/" || FAILED=1
+          done
+
+          exit $FAILED
 
   build-scan-push:
     name: 3. Build, Scan & Push to ECR
