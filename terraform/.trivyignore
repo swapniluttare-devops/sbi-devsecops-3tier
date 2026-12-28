@@ -1,0 +1,13 @@
+# Mitigated via cluster_endpoint_public_access_cidrs = ["13.235.67.192/32"]
+# Lab workstation runs in default VPC; private-only endpoint requires VPC peering/bastion.
+AWS-0040
+
+# Upstream EKS module default egress_all required for nodes to pull ECR images,
+# reach AWS APIs, and fetch OS/CNI updates. Mitigated at pod layer via
+# Kubernetes NetworkPolicy in Phase 3; production uses VPC Endpoints + strict egress (443/53/5432).
+AWS-0104
+
+# Mitigated: Restricted from 0.0.0.0/0 to single EC2 workstation IP (13.235.67.192/32).
+# Flagged only because Trivy requires RFC1918 private CIDR; workstation is in default VPC.
+# Production approach: public_access=false + Bastion/VPN/self-hosted runner inside EKS VPC.
+AWS-0041
